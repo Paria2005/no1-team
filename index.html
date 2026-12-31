@@ -970,6 +970,91 @@
       document.getElementById('themeIconMoon').classList.toggle('hidden', !isDark);
     }
 
+    // ---- Supabase: shared data for the whole team ----
+    const SUPABASE_URL = 'https://vlgqpcbibabboppqmwhx.supabase.co';
+    const SUPABASE_KEY = 'sb_publishable_KeBjDGelTyyb0TaaY8Z8Tw_wN1PyldB';
+    const API = SUPABASE_URL + '/rest/v1/site_items';
+    const ROW = 'workspace_state';
+    const BASE_KEY = STORAGE_KEY + '_synced';
+    let syncBusy = false, syncAgain = false, needRender = false, keyWarned = false;
+
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const copy = v => JSON.parse(JSON.stringify(v));
+    const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+    const byId = v => Array.isArray(v) && v.every(x => isObj(x) && x.id);
+    // three-way merge, so two people saving at once do not erase each other
+    function merge(base, mine, theirs) {
+      if (same(mine, base)) return theirs;
+      if (same(theirs, base)) return mine;
+      if (byId(mine) && byId(theirs)) {
+        const map = a => new Map((a || []).map(x => [x.id, x]));
+        const b = map(base), m = map(mine), t = map(theirs);
+        const out = [...new Set([...m.keys(), ...t.keys()])]
+          .map(id => merge(b.get(id), m.get(id), t.get(id))).filter(Boolean);
+        return out.every(x => x.ts) ? out.sort((x, y) => y.ts - x.ts) : out;
+      }
+      if (isObj(mine) && isObj(theirs)) {
+        const out = {};
+        for (const k of new Set([...Object.keys(mine), ...Object.keys(theirs)])) {
+          const v = merge((base || {})[k], mine[k], theirs[k]);
+          if (v !== undefined) out[k] = v;
+        }
+        return out;
+      }
+      return mine;
+    }
+
+    const shared = s => { const { theme, ...rest } = s; return copy(rest); };
+    async function api(query, options = {}) {
+      const res = await fetch(API + query, { ...options, cache: 'no-store',
+        headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json', Prefer: 'return=representation' } });
+      if ((res.status === 401 || res.status === 403) && !keyWarned) { keyWarned = true; alert('اتصال به Supabase برقرار نشد: کلید یا دسترسی را بررسی کنید'); }
+      if (!res.ok) throw new Error(res.status);
+      return res.json();
+    }
+
+    function adopt(data) {
+      if (!same(data, shared(state))) {
+        state = { ...copy(data), theme: state.theme };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        needRender = true;
+      }
+      // do not redraw while someone is typing
+      if (needRender && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+        needRender = false;
+        if (currentUserId) { renderHeader(); switchView(activeView); }
+      }
+    }
+
+    async function sync() {
+      if (!state) return;
+      if (syncBusy) { syncAgain = true; return; }
+      syncBusy = true;
+      try {
+        const [row] = await api(`?slug=eq.${ROW}&select=content,updated_at`);
+        const base = JSON.parse(localStorage.getItem(BASE_KEY) || 'null') || shared(await buildEmptyProductionState());
+        const remote = row ? JSON.parse(row.content) : null;
+        const mine = shared(state);
+        const merged = remote ? merge(base, mine, remote) : mine;
+        if (!remote || !same(merged, remote)) {
+          const body = JSON.stringify({ slug: ROW, title: 'NO.1 workspace', content: JSON.stringify(merged), updated_at: new Date().toISOString() });
+          const done = row
+            ? await api(`?slug=eq.${ROW}&updated_at=eq.${encodeURIComponent(row.updated_at)}`, { method: 'PATCH', body })
+            : await api('', { method: 'POST', body });
+          if (!done.length) { syncAgain = true; return; }
+        }
+        localStorage.setItem(BASE_KEY, JSON.stringify(merged));
+        adopt(merge(mine, shared(state), merged));
+      } catch (e) {
+        console.warn('sync failed', e); // offline: data stays on this device and is sent later
+      } finally {
+        syncBusy = false;
+        if (syncAgain) { syncAgain = false; setTimeout(sync, 200); }
+      }
+    }
+    setInterval(() => { if (!document.hidden) sync(); }, 3000);
+    addEventListener('online', sync);
+
     // Paint first, write to storage right after; several calls in one action become one write.
     let savePending = false;
     function flushState() {
@@ -981,7 +1066,7 @@
     function saveState() {
       if (savePending) return;
       savePending = true;
-      requestAnimationFrame(() => setTimeout(flushState));
+      requestAnimationFrame(() => setTimeout(() => { flushState(); sync(); }));
     }
     // never lose a pending write when the tab is closed or hidden
     addEventListener('pagehide', flushState);
@@ -1547,6 +1632,7 @@
 
     (async function boot() {
       await loadState();
+      sync();
       document.getElementById('loginUser').innerHTML =
         `<option value="" selected disabled>حساب کاربری</option>` +
         state.users.map(u => `<option value="${u.id}">${u.name} (${u.role})</option>`).join('');
